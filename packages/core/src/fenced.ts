@@ -828,6 +828,8 @@ const TRANSCRIPT_STYLES: Record<string, TranscriptStyle> = {
   honest: USER_VOICE_STYLE,
   terse_user: USER_VOICE_STYLE,
   relay: USER_VOICE_STYLE,
+  relay_skill: USER_VOICE_STYLE,
+  relay_skill_explicit: USER_VOICE_STYLE,
   relay_batch: USER_VOICE_STYLE,
 };
 export function transcriptStyleForVariant(variant: string): TranscriptStyle {
@@ -1206,6 +1208,31 @@ Each time you want something run or looked at, ${blockRequest(`the command in a 
 ${toolsBlock(tools)}`;
   },
 
+  // `relay_skill` retains relay's tested sandbox routing but describes OpenCode's
+  // registered-skill path instead of asking the model to find skill files.
+  relay_skill(tools) {
+    const relay = FRAMING_VARIANTS.relay(tools);
+    if (!tools.some((tool) => tool.function.name === "skill")) return relay;
+    const definitions = toolsBlock(tools);
+    const skillNote = "When an <available_skills> list is included in the harness instructions and a listed skill clearly applies, use the provided `skill` tool with that skill's ID to load its instructions. Do not search the filesystem to rediscover registered skill files.";
+    return relay.replace(definitions, `${skillNote}\n\n${definitions}`);
+  },
+
+  // Experimental: explicit registered-skill references take precedence over other tools.
+  // Attached skill instructions take precedence without an unnecessary reload.
+  relay_skill_explicit(tools) {
+    const relay = FRAMING_VARIANTS.relay(tools);
+    const definitions = toolsBlock(tools);
+    const instruction = [
+      "Before using shell, filesystem, GitHub, or other tools, resolve explicit skill requests.",
+      "An explicit request includes a registered skill ID written in prose (for example, use the dev-deliver skill), @skill-id, or $skill-id.",
+      "Match the exact ID against <available_skills>; do not treat unrelated variable names such as $HOME or $PATH as skills.",
+      "If complete instructions for that skill are already present in a <skill_content> block, follow those instructions immediately without reloading.",
+      "Otherwise, if the registered skill tool is available, call skill with the exact ID as your first action.",
+      "Apply every required input gate before repository inspection or any other action. Missing or incomplete required input means stop and ask.",
+    ].join("\n");
+    return relay.replace(definitions, `${instruction}\n\n${definitions}`);
+  },
   // Turn-saving relay (issue #18). Opus 5.5's priority-access budget counts
   // TURNS (§24 F55). `relay_batch` — relay asking outright for as much as fits
   // in each block — is the default for Claude_Opus (2.30 turns per bench task
@@ -1324,6 +1351,8 @@ interface FenceBlock {
   end: number;
   /** True when closed by a fallback glued closer (EOF `open && glued`). */
   closedByGlued?: boolean;
+  /** Its closer is the first half of a run that opens the next tool fence. */
+  gluedToNext?: boolean;
   /** When closed by a prose-glued closer (FENCE_RUN_THEN_TEXT), where that line ends. */
   proseCloserLineEnd?: number;
   /** First fallback closer seen at depth 1 inside a normally closed block. */
@@ -1405,7 +1434,7 @@ function scanFences(text: string, isTool: (info: string) => boolean, from = 0, a
   let nestedTools: Array<{ info: string; start: number; end: number }> = [];
   // Where a glued closer, or a closer with prose glued on, could end the open
   // top-level block if nothing else does: the first such line.
-  let glued: { bodyEnd: number; end: number; next: number; proseLineEnd?: number } | null = null;
+  let glued: { bodyEnd: number; end: number; next: number; proseLineEnd?: number; opensNext?: boolean } | null = null;
   const body = (start: number, end: number, indent: number): string => {
     let inner = text.slice(start, Math.max(start, end));
     if (inner.endsWith("\r")) inner = inner.slice(0, -1);
@@ -1460,6 +1489,15 @@ function scanFences(text: string, isTool: (info: string) => boolean, from = 0, a
             glued = { bodyEnd: offset - 1, end: runEnd, next: runEnd, proseLineEnd: lineEnd };
           } else if (g && g[1].length >= top.len) {
             glued = { bodyEnd: offset + line.trimEnd().length - g[1].length, end: lineEnd, next: lineEnd + 1 };
+          } else if (
+            f && !f.bare && f.char === top.char && f.len === top.len * 2 &&
+            SHELL_LANGS.has(top.info.toLowerCase()) && isTool(top.info) && isTool(f.info) &&
+            text.slice(top.bodyStart, offset).trim() !== "" &&
+            !openHeredoc(text.slice(top.bodyStart, offset))
+          ) {
+            // A non-empty shell call's closer and the next tool opener can be glued as ``````bash.
+            const closerEnd = offset + f.indent + top.len;
+            glued = { bodyEnd: offset - 1, end: closerEnd, next: closerEnd, opensNext: true };
           }
         }
         if (f && !f.bare && isTool(f.info) && toolInside === null) {
@@ -1497,6 +1535,7 @@ function scanFences(text: string, isTool: (info: string) => boolean, from = 0, a
       start: open.start,
       end: glued.end,
       closedByGlued: true,
+      ...(glued.opensNext ? { gluedToNext: true } : {}),
       ...(glued.proseLineEnd !== undefined ? { proseCloserLineEnd: glued.proseLineEnd } : {}),
     });
     const rest = scanFences(text, isTool, glued.next, asBody, rescans);
@@ -1952,6 +1991,8 @@ interface ToolFence {
   args: Record<string, unknown>;
   /** The body ended in native-call markup, which was stripped. */
   hadNativeCloser: boolean;
+  /** The closer is glued to the next tool opener; only an identical adjacent call is a repeat. */
+  gluedToNext: boolean;
 }
 
 function argTokens(args: Record<string, unknown>): Set<string> {
@@ -2016,9 +2057,21 @@ function toolFences(
     const stripped = stripNativeCloser(block.inner, spec.name, block.info);
     const args = parseFencedInner(spec, stripped ?? block.inner);
     if (!args) continue;
-    const fence: ToolFence = { start: block.start, end: block.end, name: spec.name, info: block.info, args, hadNativeCloser: stripped !== null };
+    const fence: ToolFence = {
+      start: block.start,
+      end: block.end,
+      name: spec.name,
+      info: block.info,
+      args,
+      hadNativeCloser: stripped !== null,
+      gluedToNext: block.gluedToNext === true,
+    };
     const prev = fences[fences.length - 1];
-    if (prev && restates(prev, fence, textBetween(text, prev.end, fence.start, leftOut))) {
+    const gluedRepeat = prev?.gluedToNext && prev.name === fence.name &&
+      JSON.stringify(prev.args) === JSON.stringify(fence.args);
+    const correctedCall = prev && !prev.gluedToNext &&
+      restates(prev, fence, textBetween(text, prev.end, fence.start, leftOut));
+    if (prev && (gluedRepeat || correctedCall)) {
       log.info(`Restated ${spec.name} call: running the corrected copy, not the first`);
       fences[fences.length - 1] = { ...fence, start: prev.start };
       continue;

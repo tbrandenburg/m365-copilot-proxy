@@ -8193,6 +8193,7 @@ main's cut, which the replay shows for each of those calls.
 | 12. a ```` ```bash ```` heredoc or a ```` ```write_file ```` body holding a four-backtick opener that never closes, and after the call an info-less four-backtick block | ran | ran | ran, with the text after the call, up to that block's last line, in the command or the file |
 | 13. a ```` ```bash ```` heredoc or a ```` ```write_file ```` body holding a tool opener at least three backticks longer than the call's fence (```` ``````bash ````) that never closes | ran | ran | asked again; the reason, that the call's closing ```` ``` ```` never came on a line of its own, doesn't fit |
 | 14. a ```` ```python ```` block holding a ````` ````bash ````` opener that never closes, the block's ```` ``` ````, then a ```` ```bash ```` call | ran | ran | asked again: "it was inside a ```` ```python ```` block that was never closed" |
+| 15. a non-empty ```` ```bash ```` call whose closer is glued to the next ```` ```bash ```` opener (```` ``````bash ````) | — | asked again | split into adjacent calls; identical calls collapse to one, distinct calls remain separate |
 
 **Fix** (`scanFences`, `unclosedToolCall`, `unreadableToolFence` in `fenced.ts`):
 - Inside an open fence, an opener with an info string, the same character and at least the length of the
@@ -8210,12 +8211,15 @@ main's cut, which the replay shows for each of those calls.
   exceeded the call stack), so after 8 scans a longer opener no longer nests, as on main. No reply in the
   replay below takes a second scan.
   Not one that names a tool inside a block that isn't a tool, which is the call after that block (shape 1
-  with ````` ````bash `````), nor one whose run inside a tool block holds a closer and an opener:
-  ```` ``````write_file ```` is a closer glued to the next call's opener, and read as body it wrote the
-  fence text into the file (shape 10). An info-less block of that length after the call does close the
-  opener, and the call then ends at that block's last line (shape 12). The two exceptions also keep open a
-  lone ```` ``````bash ```` line in a heredoc (shape 13), and a ````` ````bash ````` line in a python block
-  that the model then closed with ```` ``` ```` (shape 14). Main ran both; now both are asked about.
+  with ````` ````bash `````), nor a glued run inside a non-shell tool block:
+  ```` ``````write_file ```` remains body and is asked about (shape 10). A non-empty shell call with
+  a doubled run ```` ``````bash ```` is split into the first block and the next opener; only identical
+  adjacent parsed calls collapse. A distinct second command remains a second call. Empty first blocks
+  and runs inside an open heredoc are not split, so they stay unreadable and are asked about. An info-less
+  block of that length after the call does close the opener, and the call then ends at that block's last
+  line (shape 12). The two exceptions also keep open a lone ```` ``````bash ```` line in a heredoc
+  (shape 13), and a ````` ````bash ````` line in a python block that the model then closed with
+  ```` ``` ```` (shape 14). Main ran both; now both are asked about.
 - A tool fence still open at the end of the reply inside a block that isn't a tool is the call when its body
   ends in a native-call closer (F57's end marker), as before #71 (shape 1).
 - When the reply ends inside a block that isn't a tool and a tool fence opens in that block's body,
@@ -10160,3 +10164,15 @@ restatement pattern StreamHub has sent since §40 F107.
   the other 11,275 turns. Live verification on `claude-opus-5.5` confirmed unstreamed short replies, a
   streamed 4-line reply where `isLastUpdate` stripped `[idx]:\n    ` while the re-sent delta kept it, and a
   tool-agent (`3PDeclarativeAgent`) `bash` tool call.
+
+## 78. Dec 25 2026 — Explicit registered-skill references in OpenCode prompts
+
+### H78a — skill-aware relay framing improves explicit skill selection (🟡 small sample)
+
+**Hypothesis:** For GPT-6.1 Sol behind OpenCode's fenced-tool proxy, a generic instruction to resolve explicit registered-skill references before other tools improves skill use for prose, `@skill-id`, and `$skill-id`, and respects already-attached skill instructions without a redundant reload.
+
+**Observed, OpenCode v2.5.1 / `m365/gpt-6.1-sol`:** With baseline `relay`, direct `$dev-deliver 1` and `@dev-deliver 1` each led to shell calls instead of loading the skill; prose naming the skill and an explicit instruction to call the skill tool passed. With experimental `relay_skill_explicit`, direct `$dev-deliver 1`, `@dev-deliver 1`, and prose naming the skill each called `skill` first, made no shell calls, and followed the skill's current input gate (one run per form). A T3 Code run with the skill already attached also followed its gate without tool calls (one run). `relay_skill`'s `$` arm was inconclusive after account-level `PerUserThrottled` retries. The later focused `relay_skill_explicit` tests passed after the throttle cleared.
+
+**Caveats:** This is a task/model-specific, n=1-per-form live result, not a general reliability estimate. The three framings alter prompt text only; no native skill semantics are added. The generic framing must defer workflow-specific rules to the invoked/attached skill. It must not encode `dev-deliver`'s issue-reference policy.
+
+**Falsification / next test:** On a rested account, repeat the three explicit-reference forms with at least two unrelated registered skills and fresh sessions; test attached instructions separately from tool loading. Include ordinary `$HOME`/`$PATH` requests and non-skill tasks. Falsify if explicit references still use unrelated tools before the skill, or if normal variable/task prompts spuriously select skills. Do not promote this to `prompt-engineering.md` or a model-wide default until repeated real-harness results show no regression.

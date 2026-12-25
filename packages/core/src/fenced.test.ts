@@ -374,6 +374,39 @@ describe("fence shapes the models write", () => {
     expect(unreadableToolFence(text, specs)).toEqual({ name: "write_file", reason: "its closing ``` never came on a line of its own" });
   });
 
+  it("scans a glued repeat consistently and keeps a distinct next command", () => {
+    const command = "ls -la";
+    const first = `\`\`\`bash\n${command}\n`;
+    const glued = `${first}\`\`\`\`\`\`bash\n${command}\n\`\`\``;
+    expect(cmds(glued)).toEqual([{ command }]);
+    expect(fencedCallNames(glued, specs)).toEqual(["bash"]);
+    expect(findFirstToolFence(glued, specs)).toEqual({ start: 0, end: glued.length });
+
+    expect(cmds(`${first}\`\`\`\`\`\`bash\n${command}\n\`\`\`\`\`\``)).toEqual([{ command }]);
+    expect(cmds(`${first}\`\`\`\`\`\`bash\n${command}\n`)).toEqual([{ command }]);
+    expect(cmds(`\`\`\`bash\n${command}\n\`\`\`\n\`\`\`bash\n${command}\n\`\`\``)).toEqual([
+      { command },
+      { command },
+    ]);
+
+    const different = `${first}\`\`\`\`\`\`bash\ncat notes.txt\n\`\`\``;
+    expect(cmds(different)).toEqual([{ command: "ls -la" }, { command: "cat notes.txt" }]);
+    expect(cmds(`\`\`\`bash\n${command}\n\`\`\`\n\`\`\`bash\ncat notes.txt\n\`\`\``)).toEqual([
+      { command: "ls -la" },
+      { command: "cat notes.txt" },
+    ]);
+    expect(cmds(`\`\`\`bash\nls -la</bash>\n\`\`\`\`\`\`bash\n${command}\n\`\`\``)).toEqual([{ command }]);
+  });
+
+  it("does not split an empty shell block or a glued-looking line inside a heredoc", () => {
+    const empty = "```bash\n``````bash\nls -la\n```";
+    expect(cmds(empty)).toEqual([]);
+
+    const cut = "```bash\ncat > README.md <<'EOF'\n# Usage\n```python\nprint(1)\n``````bash\nnpm test\n```\nEOF\n```";
+    expect(cmds(cut)).toEqual([]);
+    expect(unreadableToolFence(cut, specs)?.name).toBe("bash");
+  });
+
   it("reads a lone longer tool opener inside a call as body, unless its run holds a closer and an opener", () => {
     // Nested, the ````bash line left the call open, and the re-ask's reason didn't fit: the call's ``` did come.
     const command = "cat >> notes.md <<'EOF'\n````bash\nEOF";
@@ -924,6 +957,49 @@ describe("defaultFramingForTone", () => {
     expect(out).not.toContain("one command at a time");
     expect(out).toMatch(/sandbox/);
     expect(transcriptStyleForVariant("relay_batch").framingTag).toBeNull();
+  });
+
+  it("adds registered-skill guidance to relay only when the skill tool is present", () => {
+    const skill: ToolDef = {
+      type: "function",
+      function: {
+        name: "skill",
+        description: "Load an available skill by ID.",
+        parameters: { type: "object", properties: { id: { type: "string" } }, required: ["id"] },
+      },
+    };
+    const out = formatFencedToolDefinitions([bash, skill], "relay_skill");
+
+    expect(out).toContain("use the provided `skill` tool with that skill's ID");
+    expect(out).toContain("```skill\n<id>\n```");
+    expect(out).toContain("Please don't use your own sandbox tools");
+    expect(out).not.toContain("put as much as you can into one block");
+    expect(transcriptStyleForVariant("relay_skill").framingTag).toBeNull();
+    expect(formatFencedToolDefinitions([bash], "relay_skill")).toBe(formatFencedToolDefinitions([bash], "relay"));
+  });
+
+  it("prioritizes explicitly mentioned and attached skills", () => {
+    const skill: ToolDef = {
+      type: "function",
+      function: {
+        name: "skill",
+        description: "Load a registered skill.",
+        parameters: { type: "object", properties: { id: { type: "string" } }, required: ["id"] },
+      },
+    };
+    const output = formatFencedToolDefinitions([bash, skill], "relay_skill_explicit");
+    expect(output).toContain("use the dev-deliver skill");
+    expect(output).toContain("@skill-id");
+    expect(output).toContain("$skill-id");
+    expect(output).toContain("$HOME or $PATH");
+    expect(output).toContain("<skill_content>");
+    expect(output).toContain("call skill with the exact ID as your first action");
+    expect(output).toContain("Missing or incomplete required input means stop and ask");
+    expect(output).not.toContain("issue number");
+    expect(output).not.toContain("owner/repository");
+    expect(output).toContain("Please don't use your own sandbox tools");
+    expect(output).toContain("```skill\n<id>\n```");
+    expect(transcriptStyleForVariant("relay_skill_explicit").framingTag).toBeNull();
   });
 
   it("asks for batching only when there's a shell to batch in — otherwise it is relay (§25 H25b)", () => {
